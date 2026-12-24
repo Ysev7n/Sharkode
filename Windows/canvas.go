@@ -40,7 +40,15 @@ type canvasClient struct {
 	cursors     map[string]bool
 	receipts    map[string]string
 	order       []string
+	submits     map[string]canvasSubmit
 	local       *canvasLocalCache
+}
+
+// canvasSubmit remembers which thread/text a client send id belongs to so a
+// retried id cannot be redirected to another conversation or altered text.
+type canvasSubmit struct {
+	Thread string
+	Text   string
 }
 type canvasRequest struct {
 	Workspace, Provider, Prompt                                                 string
@@ -239,8 +247,12 @@ func (c *canvasClient) ensureEpoch(epoch string) {
 		c.watchRetry = time.Time{}
 		c.watches = map[string]string{}
 		c.catalog = map[string]object{}
-		c.receipts = map[string]string{}
-		c.order = nil
+		if c.receipts == nil {
+			c.receipts = map[string]string{}
+		}
+		if c.submits == nil {
+			c.submits = map[string]canvasSubmit{}
+		}
 		c.cursors = map[string]bool{}
 	}
 }
@@ -328,6 +340,11 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 		return state
 	}
 	key := q.Thread + "/" + strings.ToLower(q.ID)
+	if q.Op == "send" && strings.TrimSpace(q.ID) != "" {
+		if prev, ok := c.submits[strings.ToLower(q.ID)]; ok && (prev.Thread != q.Thread || prev.Text != q.Text) {
+			return reject("同一发送标识已用于其他消息，请重新发送。")
+		}
+	}
 	if q.Op == "receipt" || q.Op == "send" && c.receipts[key] != "" {
 		r := c.receipts[key]
 		if r == "" {
@@ -381,7 +398,7 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 			return reject("此任务已结束。")
 		}
 		if q.Op == "answer" {
-			if !c.answer(d, q) {
+			if !c.answer(q.Thread, d, q) {
 				return reject("确认已过期或回答不完整。")
 			}
 		} else {
@@ -531,14 +548,22 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 		c.receipts[key] = "unknown"
 		c.order = append(c.order, key)
 		if len(c.order) > 500 {
-			delete(c.receipts, c.order[0])
+			evicted := c.order[0]
+			delete(c.receipts, evicted)
+			if i := strings.LastIndexByte(evicted, '/'); i >= 0 {
+				delete(c.submits, evicted[i+1:])
+			}
 			c.order = c.order[1:]
 		}
+		if c.submits == nil {
+			c.submits = map[string]canvasSubmit{}
+		}
+		c.submits[strings.ToLower(q.ID)] = canvasSubmit{Thread: q.Thread, Text: q.Text}
 		if d != nil {
 			if len(d.questions) > 0 {
 				return reject("请先处理待确认的操作。")
 			}
-			input := object{"threadId": q.Thread, "input": []object{{"type": "text", "text": q.Text, "text_elements": []string{}}}}
+			input := object{"threadId": q.Thread, "clientUserMessageId": q.ID, "input": []object{{"type": "text", "text": q.Text, "text_elements": []string{}}}}
 			method := "turn/start"
 			if d.turn != "" {
 				if q.Prompt != d.turn {
@@ -566,6 +591,8 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 				if d.turn == "" {
 					return reject("未核实发送结果。")
 				}
+			} else if tid := cs(data["turnId"]); tid != "" && tid != d.turn {
+				return reject("任务已切换，草稿已保留。")
 			}
 			d.sent = true
 			c.receipts[key] = "accepted"

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,8 @@ type canvasPrompt struct {
 	request any
 	card    object
 	kind    string
+	thread  string
+	turn    string
 }
 type canvasDraft struct {
 	turn      string
@@ -96,6 +99,18 @@ func (c *canvasClient) event(v object) {
 		return
 	}
 	switch v["method"] {
+	case "serverRequest/resolved":
+		// The desktop or another controller already answered/cancelled a prompt:
+		// drop it so the phone cannot answer a stale request later.
+		if resolved := p["requestId"]; resolved != nil {
+			kept := d.questions[:0]
+			for _, q := range d.questions {
+				if !canvasSameRequestID(q.request, resolved) {
+					kept = append(kept, q)
+				}
+			}
+			d.questions = kept
+		}
 	case "turn/completed":
 		if d.turn != "" && cs(co(p["turn"])["id"]) == d.turn {
 			d.failed = cs(co(p["turn"])["status"]) == "failed"
@@ -106,8 +121,12 @@ func (c *canvasClient) event(v object) {
 		if v["id"] == nil || len(d.questions) >= 16 {
 			return
 		}
-		if turn := cs(p["turnId"]); turn != "" && d.turn != "" && turn != d.turn {
+		turn := cs(p["turnId"])
+		if turn != "" && d.turn != "" && turn != d.turn {
 			return
+		}
+		if turn == "" {
+			turn = d.turn
 		}
 		kind := cs(v["method"])
 		detail := strings.Join([]string{cs(p["reason"]), cs(p["cwd"]), cs(p["command"]), cs(p["grantRoot"])}, "\n")
@@ -133,15 +152,30 @@ func (c *canvasClient) event(v object) {
 		} else if kind == "item/fileChange/requestApproval" {
 			card["title"] = "允许本次文件修改吗？"
 		}
-		d.questions = append(d.questions, canvasPrompt{v["id"], card, kind})
+		d.questions = append(d.questions, canvasPrompt{request: v["id"], card: card, kind: kind, thread: cs(p["threadId"]), turn: turn})
 	}
 }
-func (c *canvasClient) answer(d *canvasDraft, q canvasRequest) bool {
+func canvasSameRequestID(a, b any) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return fmt.Sprint(a) == fmt.Sprint(b)
+}
+
+func (c *canvasClient) answer(thread string, d *canvasDraft, q canvasRequest) bool {
 	if len(d.questions) == 0 || c.respond == nil {
 		return false
 	}
 	p := d.questions[0]
 	if p.card["id"] != q.Prompt {
+		return false
+	}
+	// The prompt belongs to the thread and turn it arrived on; a prompt from an
+	// earlier turn or another conversation must never be answered here.
+	if p.thread != "" && p.thread != thread {
+		return false
+	}
+	if p.turn != "" && d.turn != "" && p.turn != d.turn {
 		return false
 	}
 	result := object{}
